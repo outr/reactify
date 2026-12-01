@@ -116,7 +116,6 @@ trait Reactive[T] {
     once(promise.success, condition)
     promise.future
   }
-
   /**
     * Fires the value to the Reactions
     */
@@ -128,7 +127,7 @@ trait Reactive[T] {
       // propagation without effect. (A fire nested in an active one must still take it: its end ends the outer one.)
       ReactionStatus.Continue
     } else if (sync) {
-      synchronized(propagate(value, previous, null, reactions, c))
+      synchronized(propagate(value, previous, null, null, null, 0, reactions, c))
     } else {
       // A change that runs through a long chain of values nests a fire per link, and a small device stack (a Roku's is
       // about 120 frames) overruns a dozen links into a layout. Below `maxDepth` the propagation is the plain nested
@@ -137,12 +136,12 @@ trait Reactive[T] {
       if (c.depth >= Reactive.maxDepth) {
         // unless the value moves on before the link runs: its newer value, fired nearer the top, has reached the
         // reactions already (or is queued behind this), and this, run after it, would put the older value back
-        c.back = (() => if (!superseded(value)) { propagate(value, previous, null, reactions, c); () }) :: c.back
+        c.back = (() => if (!superseded(value)) { propagate(value, previous, null, null, null, 0, reactions, c); () }) :: c.back
         ReactionStatus.Continue
       } else {
         c.depth += 1
         val top = c.depth == 1
-        val status = try propagate(value, previous, null, reactions, c) catch {
+        val status = try propagate(value, previous, null, null, null, 0, reactions, c) catch {
           // the outermost fire ends in a throw: what its chain deferred goes with it, as it would have nested, and is not
           // left for the next fire on this thread to run
           case t: Throwable => {
@@ -159,10 +158,19 @@ trait Reactive[T] {
   /** `fire` to this one's own reactions as they are now: its one reaction as it is, without a list made for it, and,
     * where it has none, nothing made at all. Where `reactions` is overridden (a group's, which hands each reaction to its
     * items), to those it gives, as `fire` with them would; that is asked once of a value that has never had one of its
-    * own, which is known to have none after (`Reactive.Unheard`). What `fire` does, written out again rather than
-    * called, as a call more for each link of a chain of fires would be a frame more on a small device stack. */
-  private[reactify] final def fireHeard(value: T, previous: Option[T]): ReactionStatus = {
+    * own, which is known to have none after (`Reactive.Unheard`). */
+  private[reactify] final def fireHeard(value: T, previous: Option[T]): ReactionStatus = fireChange(value, previous, null)
+
+  /** `fireHeard`, with the value before given as a value holds it (`held`, as `Val.heldPrevious`: null for none) where
+    * `previous` is null, made into an `Option` only where a reaction other than a value's own hears it: a value worked
+    * out from others ignores what they were, and most values heard are heard only by those. Its reactions as they are
+    * now: its one, the first `count` of its array (read under its lock, and never written while a fire may read them),
+    * or a list (an index's, or those a group gives). What `fire` does, written out again rather than called, as a call
+    * more for each link of a chain of fires would be a frame more on a small device stack. */
+  private[reactify] final def fireChange(value: T, previous: Option[T], held: Any): ReactionStatus = {
     var one: Reaction[T] = null
+    var items: Array[Reaction[T]] = null
+    var n = 0
     var many: List[Reaction[T]] = Nil
     heldReactions match {
       case r: Reaction[T @unchecked] => one = r
@@ -170,24 +178,37 @@ trait Reactive[T] {
         case own: Reactions.OwnReactions[_] if own.owner eq this => Reactions.unheard(this)
         case other => many = other()
       }
-      case held: Reactions[T @unchecked] => many = held()
+      case h: Reactions[T @unchecked] => h.synchronized {
+        val s = h.store
+        if (s != null) {
+          if (s.index != null) many = s.index()
+          else {
+            items = s.items
+            n = s.count
+            s.shared = true
+          }
+        }
+      }
       case _ => // none
     }
     val sync = synchronize
     val c = Reactive.propagations.get()
-    if (one == null && many.isEmpty && !sync && (c.innermost == null || Reactive.propagationOf(this, c) == null)) {
+    if (one == null && n == 0 && many.isEmpty && !sync && (c.innermost == null || Reactive.propagationOf(this, c) == null)) {
       ReactionStatus.Continue
     } else if (sync) {
-      synchronized(propagate(value, previous, one, many, c))
+      synchronized(propagate(value, previous, held, one, items, n, many, c))
     } else if (c.depth >= Reactive.maxDepth) {
+      val before = if (previous != null) previous else Val.heldOption[T](held)
       val first = one
+      val array = items
+      val size = n
       val rest = many
-      c.back = (() => if (!superseded(value)) { propagate(value, previous, first, rest, c); () }) :: c.back
+      c.back = (() => if (!superseded(value)) { propagate(value, before, null, first, array, size, rest, c); () }) :: c.back
       ReactionStatus.Continue
     } else {
       c.depth += 1
       val top = c.depth == 1
-      val status = try propagate(value, previous, one, many, c) catch {
+      val status = try propagate(value, previous, held, one, items, n, many, c) catch {
         // the outermost fire ends in a throw: what its chain deferred goes with it, as it would have nested, and is not
         // left for the next fire on this thread to run
         case t: Throwable => {
@@ -204,33 +225,55 @@ trait Reactive[T] {
     * reaction runs in order while the status stays Continue; one that returns Stop, or stops propagation, ends it with
     * Stop. One function rather than a chain of them (and a loop rather than a closure per reaction), because a change
     * that propagates through many values nests a fire per value, and a platform with a small stack (a Roku's is about
-    * 120 frames) runs out a few levels into a layout otherwise.
+    * 120 frames) runs out a few levels into a layout otherwise. The reactions are `one`, then the first `n` of `items`,
+    * then `reactions`, each where it is there.
     *
     * The status lives in the propagation, on the thread's list of those under way, put there here and taken off at
     * the end, rather than in a thread-local of each value: one thread-local for the thread, and none made for each
-    * value. A value has one status on a thread, so a propagation of it nested in one under way (a reaction that sets the
-    * value again) ends the outer one with it: the outer stops, and its later reactions do not hear the older value
-    * after the newer. */
-  private def propagate(value: T, previous: Option[T], one: Reaction[T], reactions: List[Reaction[T]],
-                        c: Reactive.Propagations): ReactionStatus = {
-    val p = new Reactive.Propagation(this, ReactionStatus.Continue, c.innermost)
-    c.innermost = p
+    * value. The propagation is the thread's for its depth of nesting (`Propagations.enter`), not one made for each
+    * fire. A value has one status on a thread, so a propagation of it nested in one under way (a reaction that sets
+    * the value again) ends the outer one with it: the outer stops, and its later reactions do not hear the older value
+    * after the newer.
+    *
+    * `previous` null is made from `held` (`Val.heldOption`) for the first reaction that is not a value's own
+    * (`Val.Dependent`), which is given None, as it reads no value before. */
+  private def propagate(value: T, previous: Option[T], held: Any, one: Reaction[T], items: Array[Reaction[T]], n: Int,
+                        reactions: List[Reaction[T]], c: Reactive.Propagations): ReactionStatus = {
+    val p = c.enter(this)
+    var before = previous
     try {
       var stopped = false
       if (one != null) {
-        val reactionStatus = one(value, previous)
+        val reactionStatus = if (one.isInstanceOf[Val.Dependent]) one(value, None) else {
+          if (before == null) before = Val.heldOption[T](held)
+          one(value, before)
+        }
         stopped = !(reactionStatus == ReactionStatus.Continue && p.status == ReactionStatus.Continue)
+      }
+      var i = 0
+      while (!stopped && i < n) {
+        val reaction = items(i)
+        val reactionStatus = if (reaction.isInstanceOf[Val.Dependent]) reaction(value, None) else {
+          if (before == null) before = Val.heldOption[T](held)
+          reaction(value, before)
+        }
+        stopped = !(reactionStatus == ReactionStatus.Continue && p.status == ReactionStatus.Continue)
+        i += 1
       }
       var remaining = reactions
       while (!stopped && remaining.nonEmpty) {
         val reaction = remaining.head
-        val reactionStatus = reaction(value, previous)
+        val reactionStatus = if (reaction.isInstanceOf[Val.Dependent]) reaction(value, None) else {
+          if (before == null) before = Val.heldOption[T](held)
+          reaction(value, before)
+        }
         stopped = !(reactionStatus == ReactionStatus.Continue && p.status == ReactionStatus.Continue)
         remaining = remaining.tail
       }
       if (stopped) ReactionStatus.Stop else ReactionStatus.Continue
     } finally {
       c.innermost = p.outer
+      c.leave(p)
       if (c.innermost != null) {
         val outer = Reactive.propagationOf(this, c)
         if (outer != null) outer.status = null
@@ -260,11 +303,90 @@ object Reactive {
     var front: List[() => Unit] = Nil
     var back: List[() => Unit] = Nil
     var innermost: Propagation = null
+
+    // The thread's propagations by how deeply they nest, each kept for the next at its depth: a fire with reactions made
+    // one, and most of what it cost was that.
+    private var frames: Array[Propagation] = null
+    private var nested: Int = 0
+
+    /** The evaluation under way on this thread (`Val.evaluate`), the innermost, or null; and the thread's evaluations'
+      * frames, by how deeply they nest, each kept for the next at its depth, as `frames` are. */
+    var evaluating: Val.Frame = null
+    private var evaluations: Array[Val.Frame] = null
+    private var evaluated: Int = 0
+
+    /** A propagation of `reactive` begun, inside the innermost under way: the thread's at this depth. */
+    def enter(reactive: Reactive[_]): Propagation = {
+      if (frames == null) frames = new Array[Propagation](16)
+      else if (nested == frames.length) frames = grown(frames)
+      var p = frames(nested)
+      if (p == null) {
+        p = new Propagation(reactive, ReactionStatus.Continue, innermost)
+        frames(nested) = p
+      } else {
+        p.reactive = reactive
+        p.status = ReactionStatus.Continue
+        p.outer = innermost
+      }
+      nested += 1
+      innermost = p
+      p
+    }
+
+    /** `p`, the propagation begun last, ended (once `innermost` is what it was nested in): it holds nothing after. */
+    def leave(p: Propagation): Unit = {
+      nested -= 1
+      p.reactive = null
+      p.outer = null
+    }
+
+    /** An evaluation of `v` begun, inside the one under way: the thread's frame at this depth, the innermost now. */
+    def enterEvaluation(v: Val[_], updating: Boolean): Val.Frame = {
+      if (evaluations == null) evaluations = new Array[Val.Frame](16)
+      else if (evaluated == evaluations.length) evaluations = grownEvaluations(evaluations)
+      var e = evaluations(evaluated)
+      if (e == null) {
+        e = new Val.Frame
+        evaluations(evaluated) = e
+      }
+      e.v = v
+      e.updating = updating
+      e.outer = evaluating
+      evaluated += 1
+      evaluating = e
+      e
+    }
+
+    /** `e`, the evaluation begun last, done with (once `evaluating` is what it was nested in): it holds nothing after. */
+    def leaveEvaluation(e: Val.Frame): Unit = {
+      evaluated -= 1
+      e.clear()
+    }
+
+    private def grown(a: Array[Propagation]): Array[Propagation] = {
+      val b = new Array[Propagation](a.length * 2)
+      var i = 0
+      while (i < a.length) {
+        b(i) = a(i)
+        i += 1
+      }
+      b
+    }
+
+    private def grownEvaluations(a: Array[Val.Frame]): Array[Val.Frame] = {
+      val b = new Array[Val.Frame](a.length * 2)
+      var i = 0
+      while (i < a.length) {
+        b(i) = a(i)
+        i += 1
+      }
+      b
+    }
   }
 
   /** A propagation of `reactive`'s value under way: its status, null once a nested propagation of the same value has
-    * ended it. */
-  private[reactify] final class Propagation(val reactive: Reactive[_], var status: ReactionStatus, val outer: Propagation)
+    * ended it. The thread's for its depth of nesting, used again by the next propagation there (`Propagations.enter`). */
+  private[reactify] final class Propagation(var reactive: Reactive[_], var status: ReactionStatus, var outer: Propagation)
 
   private[reactify] val propagations: ThreadLocal[Propagations] = new ThreadLocal[Propagations] {
     override def initialValue(): Propagations = new Propagations

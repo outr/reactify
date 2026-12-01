@@ -6,98 +6,56 @@ import reactify.Reactive
   * Reactions represents a list of Reaction instances specifically associated with a Reactive
   */
 class Reactions[T] {
-  // Most values have a reaction or two, and are kept as a plain list, which costs nothing beyond it. A value that comes to
-  // have many (a theme's colour, one for each thing bound to it) moves them into an index (`ReactionIndex`), where adding
-  // one and taking one out cost the same however many there are, and back to a list once few are left.
-  private var list: List[Reaction[T]] = Nil
-  private var index: Option[ReactionIndex[T]] = None
+  // Most values have a reaction or two, and keep them in an array in firing order, added to in place, which a value that
+  // comes to have many (a theme's colour, one for each thing bound to it) moves into an index (`ReactionIndex`): all of
+  // it in a `ReactionArray`, made with the first. A fire reads it under this one's lock.
+  private[reactify] var store: ReactionArray[T] = null
 
   /**
     * Return all Reactions associated with this Reactive
     */
   def apply(): List[Reaction[T]] = synchronized {
-    index match {
-      case Some(i) => i()
-      case None => list
-    }
+    if (store == null) Nil else store.list()
   }
 
   /**
     * Add a Reaction
     */
   def +=(reaction: Reaction[T]): Reaction[T] = synchronized {
-    index match {
-      case Some(i) => i += reaction
-      case None =>
-        // The list is kept sorted by priority and distinct, so the reaction goes where a stable sort of the list with it
-        // appended would put it (after every reaction that does not compare above it), unless the same one is already
-        // there (`Reactions.same`).
-        var rest = list
-        while (rest.nonEmpty && !Reactions.same(rest.head, reaction)) rest = rest.tail
-        if (rest.isEmpty) place(reaction)
-    }
+    if (store == null) store = new ReactionArray[T]
+    store.add(reaction)
     reaction
   }
 
   /** Add a reaction known not to be here already (a Val's own, on a value it has just come to depend on). */
   private[reactify] def append(reaction: Reaction[T]): Unit = synchronized {
-    index match {
-      case Some(i) => i.append(reaction)
-      case None => place(reaction)
-    }
-  }
-
-  private def place(reaction: Reaction[T]): Unit = {
-    if (list.isEmpty || list.last.compare(reaction) <= 0) list = list :+ reaction
-    else {
-      var at = 0
-      var placing = true
-      list.foreach { r =>
-        if (placing && r.compare(reaction) <= 0) at += 1
-        else placing = false
-      }
-      list = list.take(at) ::: (reaction :: list.drop(at))
-    }
-    if (list.size > Reactions.indexFrom) {
-      val made = new ReactionIndex[T]
-      list.foreach(r => made.append(r))
-      index = Some(made)
-      list = Nil
-    }
+    if (store == null) store = new ReactionArray[T]
+    store.append(reaction)
   }
 
   /**
     * Remove a Reaction
     */
   def -=(reaction: Reaction[T]): Boolean = synchronized {
-    index match {
-      case Some(i) =>
-        val removed = i -= reaction
-        if (i.size < Reactions.indexTo) {
-          list = i()
-          index = None
-        }
-        removed
-      case None =>
-        val before = list.length
-        list = list.filterNot(_ eq reaction)
-        list.length != before
-    }
+    store != null && store.remove(reaction)
   }
 
   /**
     * Remove all Reactions
     */
   def clear(): Unit = synchronized {
-    index.foreach(_.clear())
-    index = None
-    list = Nil
+    if (store != null) store.clear()
   }
 
   /** How many reactions are left, as far as 2: what a value holding these as its own (`Reactive.heldReactions`) asks
     * as one is taken out, to hold the one left as it is, or none. (An index is never left with fewer than 8.) */
   private[reaction] def fewLeft: Int = synchronized {
-    if (index.nonEmpty) 2 else if (list.isEmpty) 0 else if (list.tail.isEmpty) 1 else 2
+    if (store == null) 0 else store.fewLeft
+  }
+
+  /** The first reaction, where there is one: the one left where `fewLeft` is 1. */
+  private[reaction] def first: Reaction[T] = synchronized {
+    if (store == null) null else store.first
   }
 }
 
@@ -190,7 +148,7 @@ object Reactions {
         if (removed) {
           val left = many.fewLeft
           if (left == 0) owner.heldReactions = Reactive.Unheard
-          else if (left == 1) owner.heldReactions = many().head
+          else if (left == 1) owner.heldReactions = many.first
         }
         removed
       case _ => false

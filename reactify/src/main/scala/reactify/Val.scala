@@ -57,12 +57,8 @@ class Val[T] protected() extends Reactive[T] with Stateful[T] {
 
   def references: Set[Val[_]] = _references
 
-  private lazy val reaction: Reaction[Any] = new Reaction[Any] {
-    override def apply(value: Any, previous: Option[Any]): ReactionStatus = {
-      Val.evaluate(Val.this, updating = true)
-      ReactionStatus.Continue
-    }
-  }
+  // what it hears its dependencies change by, made when it first has one
+  private lazy val reaction: Reaction[Any] = new Val.Dependent(this)
 
   protected def set(value: => T): Unit = Val.set(this, value)
 
@@ -114,11 +110,6 @@ class Val[T] protected() extends Reactive[T] with Stateful[T] {
 }
 
 object Val {
-  // null when nothing is being evaluated on this thread (no Option per evaluation and per read)
-  private val evaluating: ThreadLocal[Evaluating] = new ThreadLocal[Evaluating] {
-    override def initialValue(): Evaluating = null
-  }
-
   /** What a value with no state yet holds as its failure (`heldFailure`), its state being null: a read of it throws a
     * `MatchError`, made then. Not a `Throwable` itself: one made as the first value is (an app's start) is a stack
     * trace taken there, which on the web, with DevTools open (or Lighthouse, or any client of the DevTools protocol),
@@ -135,6 +126,9 @@ object Val {
   private[reactify] def previousValue[T](held: Any): T = {
     if (held.asInstanceOf[AnyRef] eq NullPrevious) null.asInstanceOf[T] else held.asInstanceOf[T]
   }
+
+  /** What `heldPrevious` holds (or `currentAsPrevious` gave), as an `Option` of the value it was: None for null. */
+  private[reactify] def heldOption[T](held: Any): Option[T] = if (held == null) None else Some(previousValue[T](held))
 
   /** `v`'s value as its previous one, as `heldPrevious` holds it, or null where it has none (`v.option` was None). */
   private[reactify] def currentAsPrevious(v: Val[_]): Any = v.heldFailure match {
@@ -176,11 +170,11 @@ object Val {
     v.heldFailure match {
       case null if value == v.heldValue => // Same value, ignore
       case _ => {
-        val previous = v.option
         v.heldPrevious = currentAsPrevious(v)
         v.heldValue = value
         v.heldFailure = null
-        v.fireHeard(value, previous)
+        // (the value before as an Option only where a reaction that is not a value's own hears it)
+        v.fireChange(value, null, v.heldPrevious)
         // heard: a value set plainly has no more use for the one before it (only a function that reads its own value does,
         // and the evaluation that makes one sets it again), and kept, it held what it was (a screen left, a component taken
         // apart) until the next change
@@ -198,48 +192,49 @@ object Val {
   /** Evaluate `v`'s function, and on a new value fire its reactions. Only the function's own exception becomes the
     * value's `Failure` (rethrown by the next read); an exception thrown by a reaction propagates to whoever set the
     * value, rather than marking a value that was evaluated correctly as failed. A value set as it is (no function) is
-    * evaluated as its function was, reading nothing: to the value it has. */
+    * evaluated as its function was, reading nothing: to the value it has.
+    *
+    * What the function reads is noted in the thread's frame for this depth of evaluation (`Frame`, kept from one
+    * evaluation to the next), each value once, and compared with what it read last time (`_references`) where it is:
+    * only where they differ is a set of them made. A set grown a value at a time and an evaluation's own frame were
+    * most of what an evaluation cost, made at every one though what it reads is nearly always what it read before. */
   def evaluate[T](v: Val[T], updating: Boolean): Unit = {
     val f = v.function
     var evaluated: T = null.asInstanceOf[T]
     var failed: Throwable = null
-    var references: Set[Val[_]] = Set.empty
     if (f == null && (v.heldFailure match { case null => true; case _ => false })) {
       evaluated = v.heldValue
-    } else {
-      val original = evaluating.get()
-      val e = new Evaluating(v, updating)
-      evaluating.set(e)
-      try {
-        evaluated = f()
-      } catch {
-        case t: Throwable => failed = t
-      } finally {
-        evaluating.set(original)
+      // it reads nothing: what it read before is let go of
+      if (v._references.nonEmpty) {
+        v._references.foreach(r => Reactions.remove(r.asInstanceOf[Val[Any]], v.reaction))
+        v._references = Set.empty
       }
-      references = e.references
+    } else {
+      val c = Reactive.propagations.get()
+      val e = c.enterEvaluation(v, updating)
+      try {
+        try {
+          evaluated = f()
+        } catch {
+          case t: Throwable => failed = t
+        } finally {
+          c.evaluating = e.outer
+        }
+        if (failed == null) follow(v, e)
+      } finally {
+        c.leaveEvaluation(e)
+      }
     }
 
     failed match {
       case null => {
-        val previousReferences = v._references
-        // Only when the dependencies changed (never for a value without any, like every `@=`): detach from the
-        // dropped ones, attach to the new ones, and remember them.
-        if ((previousReferences.nonEmpty || references.nonEmpty) && !sameReferences(previousReferences, references)) {
-          val removed = previousReferences.diff(references)
-          val added = references.diff(previousReferences)
-          removed.foreach(r => Reactions.remove(r.asInstanceOf[Val[Any]], v.reaction))
-          added.foreach(r => Reactions.append(r.asInstanceOf[Val[Any]], v.reaction))
-          v._references = references
-        }
         v.heldFailure match {
           case null if evaluated == v.heldValue => // Same value, ignore
           case _ => {
-            val previous = v.option
             v.heldPrevious = currentAsPrevious(v)
             v.heldValue = evaluated
             v.heldFailure = null
-            v.fireHeard(evaluated, previous)
+            v.fireChange(evaluated, null, v.heldPrevious)
           }
         }
       }
@@ -247,6 +242,34 @@ object Val {
         v.heldPrevious = currentAsPrevious(v)
         v.heldValue = null.asInstanceOf[T]
         v.heldFailure = t
+      }
+    }
+  }
+
+  /** `v` made to depend on what its evaluation `e` read, where that is not what it depended on: detached from the
+    * dropped, attached to the new, and they remembered. Nothing is made where they are the same. */
+  private def follow(v: Val[_], e: Frame): Unit = {
+    val before = v._references
+    val n = e.count
+    var same = before.size == n
+    var i = 0
+    while (same && i < n) {
+      same = before.contains(e.reads(i))
+      i += 1
+    }
+    if (!same) {
+      var references: Set[Val[_]] = Set.empty
+      i = 0
+      while (i < n) {
+        references += e.reads(i)
+        i += 1
+      }
+      if (!sameReferences(before, references)) {
+        val removed = before.diff(references)
+        val added = references.diff(before)
+        removed.foreach(r => Reactions.remove(r.asInstanceOf[Val[Any]], v.reaction))
+        added.foreach(r => Reactions.append(r.asInstanceOf[Val[Any]], v.reaction))
+        v._references = references
       }
     }
   }
@@ -259,14 +282,14 @@ object Val {
       previous == current
 
   def get[T](v: Val[T]): T = {
-    val e = evaluating.get()
+    val e = Reactive.propagations.get().evaluating
     // a function reading its own value, evaluated again for a change to what it reads, reads the value before its own last
     // change; one with none kept (the value was last set plainly, or never changed) reads what it is
     if (e != null && (e.v eq v) && e.updating && v.heldPrevious != null) {
       previousValue[T](v.heldPrevious)
     } else {
       if (e != null && !(e.v eq v)) {
-        e.references += v
+        e.read(v)
       }
       v.heldFailure match {
         case null => v.heldValue
@@ -276,5 +299,122 @@ object Val {
     }
   }
 
+  /** What a value hears the values it is worked out from change by: it works itself out again. It reads nothing of
+    * the change, so a fire gives it no value before (`Reactive.propagate`). */
+  private[reactify] final class Dependent(v: Val[_]) extends Reaction[Any] {
+    override def apply(value: Any, previous: Option[Any]): ReactionStatus = {
+      Val.evaluate(v, updating = true)
+      ReactionStatus.Continue
+    }
+  }
+
+  /** An evaluation under way (`evaluate`): the value, whether it is worked out again for a change, the one it is
+    * nested in, and what it has read, each once, in the order first read (the first `count` of `reads`). Past
+    * `Val.Scanned` values read, an open table of them by identity (`table`) tells a value read before at once. One for
+    * each depth of evaluation on a thread, kept there for the next (`Reactive.Propagations.enterEvaluation`). */
+  private[reactify] final class Frame {
+    var v: Val[_] = null
+    var updating: Boolean = false
+    var outer: Frame = null
+    var reads: Array[Val[_]] = new Array[Val[_]](8)
+    var count: Int = 0
+    private var table: Array[Val[_]] = null
+    // a table let go of by the last evaluation that needed one, for the next
+    private var spare: Array[Val[_]] = null
+
+    /** `r` read: noted, unless it was already. */
+    def read(r: Val[_]): Unit = {
+      if (table == null) {
+        var seen = false
+        var i = 0
+        while (!seen && i < count) {
+          seen = reads(i) eq r
+          i += 1
+        }
+        if (!seen) {
+          add(r)
+          if (count > Val.Scanned) tabled()
+        }
+      } else if (put(r)) {
+        add(r)
+      }
+    }
+
+    private def add(r: Val[_]): Unit = {
+      if (count == reads.length) {
+        val more = new Array[Val[_]](count * 2)
+        var i = 0
+        while (i < count) {
+          more(i) = reads(i)
+          i += 1
+        }
+        reads = more
+      }
+      reads(count) = r
+      count += 1
+    }
+
+    // the table made, of what has been read
+    private def tabled(): Unit = {
+      table = if (spare != null) spare else new Array[Val[_]](64)
+      spare = null
+      var i = 0
+      while (i < count) {
+        put(reads(i))
+        i += 1
+      }
+    }
+
+    // `r` put in the table: whether it was not there (the table kept at most half full)
+    private def put(r: Val[_]): Boolean = {
+      if ((count + 1) * 2 > table.length) {
+        val old = table
+        table = new Array[Val[_]](old.length * 2)
+        var i = 0
+        while (i < old.length) {
+          if (old(i) != null) put(old(i))
+          i += 1
+        }
+      }
+      val mask = table.length - 1
+      var at = System.identityHashCode(r) & mask
+      while (table(at) != null && !(table(at) eq r)) at = (at + 1) & mask
+      if (table(at) == null) {
+        table(at) = r
+        true
+      } else {
+        false
+      }
+    }
+
+    /** Done with: it holds nothing it read (a table, emptied, kept for the next that needs one, unless very large). */
+    def clear(): Unit = {
+      var i = 0
+      while (i < count) {
+        reads(i) = null
+        i += 1
+      }
+      count = 0
+      if (reads.length > 1024) reads = new Array[Val[_]](8)
+      if (table != null) {
+        if (table.length <= 1024) {
+          i = 0
+          while (i < table.length) {
+            table(i) = null
+            i += 1
+          }
+          spare = table
+        }
+        table = null
+      }
+      v = null
+      outer = null
+    }
+  }
+
+  /** How many values read a frame looks through to tell one read before, before it keeps a table of them. */
+  private[reactify] val Scanned: Int = 8
+
+  /** What an evaluation under way was, before `Frame`: no longer made, kept for code compiled against it. */
   class Evaluating(val v: Val[_], val updating: Boolean, var references: Set[Val[_]] = Set.empty)
 }
