@@ -88,6 +88,26 @@ class BookkeepingSpec extends AnyWordSpec with Matchers {
     }
   }
 
+  "An event set with `@=`" should {
+    "reach a channel's reactions, and each channel of a group, as `:=` does" in {
+      def heard(set: (Channel[Int], Int) => Unit): List[String] = {
+        val a = Channel[Int]
+        val b = Channel[Int]
+        var heard = List.empty[String]
+        a.attach(i => heard = heard :+ s"a$i")
+        b.attach(i => heard = heard :+ s"b$i")
+        set(a, 1)
+        val both = a & b
+        both.attach(i => heard = heard :+ s"g$i")
+        set(both, 2)
+        heard
+      }
+      val statically = heard((c, i) => c @= i)
+      statically should be(heard((c, i) => c := i))
+      statically should contain allOf ("a1", "a2", "b2", "g2")
+    }
+  }
+
   "A reaction's order" should {
     "be its priority's as java.lang.Double.compare has it" in {
       val ps = List(Double.NegativeInfinity, -1.5, -0.0, 0.0, 1.0, 2.5, Double.PositiveInfinity, Double.NaN)

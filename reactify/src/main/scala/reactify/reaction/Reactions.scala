@@ -6,56 +6,195 @@ import reactify.Reactive
   * Reactions represents a list of Reaction instances specifically associated with a Reactive
   */
 class Reactions[T] {
-  // Most values have a reaction or two, and keep them in an array in firing order, added to in place, which a value that
-  // comes to have many (a theme's colour, one for each thing bound to it) moves into an index (`ReactionIndex`): all of
-  // it in a `ReactionArray`, made with the first. A fire reads it under this one's lock.
-  private[reactify] var store: ReactionArray[T] = null
+  // Most values have a reaction or two, and keep them in an array in firing order (`items`, the first `count` of it),
+  // as long as they are and grown by half again as more come. A value that comes to have many (a theme's colour, one
+  // for each thing bound to it) moves them into an index (`ReactionIndex`), where adding one and taking one out cost
+  // the same however many there are, and back to an array once few are left.
+  //
+  // A fire reads `items` and `count` as they are (under this one's lock) and runs those, so a fire under way runs the
+  // reactions it began with: a reaction added after the rest goes into the slot past `count`, which no fire reads, in
+  // place; one put before others, or taken out, moves the others in place where no fire has read the array since it
+  // was made (`shared`), and otherwise makes a new array, leaving the one a fire may be reading as it was. The array was
+  // a list, and adding to its end copied the whole list. What it keeps is no more than the list's cells were.
+  private[reactify] var items: Array[Reaction[T]] = null
+  // how many of `items` are reactions, and whether a fire has read them (`Reactions.Shared`), in one number
+  private var counted: Int = 0
+  private[reactify] var index: ReactionIndex[T] = null
+
+  private[reactify] def count: Int = counted & Reactions.Counted
+  private def shared: Boolean = (counted & Reactions.Shared) != 0
+  private def counts(n: Int, read: Boolean): Unit = counted = if (read) n | Reactions.Shared else n
+
+  /** The first `count` of `items`, for a fire to run, the array marked as read. Under this one's lock. */
+  private[reactify] def read(): Unit = counted = counted | Reactions.Shared
 
   /**
     * Return all Reactions associated with this Reactive
     */
   def apply(): List[Reaction[T]] = synchronized {
-    if (store == null) Nil else store.list()
+    if (index != null) index()
+    else {
+      var l: List[Reaction[T]] = Nil
+      var i = count - 1
+      while (i >= 0) {
+        l = items(i) :: l
+        i -= 1
+      }
+      l
+    }
   }
 
   /**
     * Add a Reaction
     */
   def +=(reaction: Reaction[T]): Reaction[T] = synchronized {
-    if (store == null) store = new ReactionArray[T]
-    store.add(reaction)
+    if (index != null) index += reaction
+    else {
+      // The reactions are kept sorted by priority and distinct, so the reaction goes where a stable sort of them with
+      // it appended would put it (after every reaction that does not compare above it), unless the same one is already
+      // there (`Reactions.same`).
+      val n = count
+      var i = 0
+      while (i < n && !Reactions.same(items(i), reaction)) i += 1
+      if (i == n) place(reaction)
+    }
     reaction
   }
 
   /** Add a reaction known not to be here already (a Val's own, on a value it has just come to depend on). */
   private[reactify] def append(reaction: Reaction[T]): Unit = synchronized {
-    if (store == null) store = new ReactionArray[T]
-    store.append(reaction)
+    if (index != null) index.append(reaction)
+    else place(reaction)
+  }
+
+  private def place(reaction: Reaction[T]): Unit = {
+    val n = count
+    if (n == 0 || items(n - 1).compare(reaction) <= 0) {
+      // after the rest: into the slot past the last, which no fire reads
+      if (items == null || n == items.length) {
+        items = copied(n, -1, null)
+        counts(n, read = false)
+      }
+      items(n) = reaction
+    } else {
+      // before the first that compares above it: those after moved up in place, or in a new array
+      var at = 0
+      while (at < n && items(at).compare(reaction) <= 0) at += 1
+      if (shared || n == items.length) {
+        items = copied(n, at, reaction)
+        counts(n, read = false)
+      } else {
+        var i = n
+        while (i > at) {
+          items(i) = items(i - 1)
+          i -= 1
+        }
+        items(at) = reaction
+      }
+    }
+    counts(n + 1, shared)
+    if (n + 1 > Reactions.indexFrom) {
+      val made = new ReactionIndex[T]
+      var i = 0
+      while (i <= n) {
+        made.append(items(i))
+        i += 1
+      }
+      index = made
+      items = null
+      counts(0, read = false)
+    }
+  }
+
+  // A new array with room for one more than `n` (as many as it holds now and half again, at least 2), holding the first
+  // `n` of `items`, with `put` at `at` where `at` is not -1 (those from `at` on moved up one).
+  private def copied(n: Int, at: Int, put: Reaction[T]): Array[Reaction[T]] = {
+    val room = if (n < 2) 2 else n + 1 + n / 2
+    val a = new Array[Reaction[T]](room)
+    var i = 0
+    var j = 0
+    while (i < n) {
+      if (i == at) {
+        a(j) = put
+        j += 1
+      }
+      a(j) = items(i)
+      i += 1
+      j += 1
+    }
+    a
   }
 
   /**
     * Remove a Reaction
     */
   def -=(reaction: Reaction[T]): Boolean = synchronized {
-    store != null && store.remove(reaction)
+    if (index != null) {
+      val removed = index -= reaction
+      if (index.size < Reactions.indexTo) {
+        val left = index()
+        index = null
+        items = null
+        counts(0, read = false)
+        left.foreach(r => place(r))
+      }
+      removed
+    } else {
+      val n = count
+      var found = 0
+      var i = 0
+      while (i < n) {
+        if (items(i) eq reaction) found += 1
+        i += 1
+      }
+      if (found == 0) false
+      else {
+        // the rest moved down over it in place, or, where a fire has read them, into a new array as long as they are:
+        // the fire reads the ones it began with
+        val left = n - found
+        val a = if (left == 0) null else if (!shared) items else new Array[Reaction[T]](left)
+        var j = 0
+        i = 0
+        while (i < n) {
+          val r = items(i)
+          if (!(r eq reaction)) {
+            a(j) = r
+            j += 1
+          }
+          i += 1
+        }
+        if (a eq items) {
+          while (j < n) {
+            a(j) = null
+            j += 1
+          }
+        }
+        items = a
+        counts(left, read = false)
+        true
+      }
+    }
   }
 
   /**
     * Remove all Reactions
     */
   def clear(): Unit = synchronized {
-    if (store != null) store.clear()
+    if (index != null) index.clear()
+    index = null
+    items = null
+    counts(0, read = false)
   }
 
   /** How many reactions are left, as far as 2: what a value holding these as its own (`Reactive.heldReactions`) asks
     * as one is taken out, to hold the one left as it is, or none. (An index is never left with fewer than 8.) */
   private[reaction] def fewLeft: Int = synchronized {
-    if (store == null) 0 else store.fewLeft
+    if (index != null) 2 else if (count > 2) 2 else count
   }
 
   /** The first reaction, where there is one: the one left where `fewLeft` is 1. */
   private[reaction] def first: Reaction[T] = synchronized {
-    if (store == null) null else store.first
+    if (index != null) index().head else if (count == 0) null else items(0)
   }
 }
 
@@ -158,6 +297,12 @@ object Reactions {
   /** How many reactions a value keeps as a plain list before it indexes them, and how few it goes back to one at. */
   private[reaction] val indexFrom: Int = 32
   private[reaction] val indexTo: Int = 8
+
+  // in `Reactions.counted`: the count (never past `indexFrom`), and the bit saying a fire has read the array: low
+  // enough that the number stays a small integer to a JavaScript engine (V8's are 31 bits), which keeps it in the object
+  // rather than in a number of its own made at every write
+  private[reaction] val Shared: Int = 1 << 16
+  private[reaction] val Counted: Int = Shared - 1
 
   /** What a reaction is equal to others by, as a number: its function for the function reactions `attach` and `changes`
     * make (two of them are equal when their functions are), and the reaction itself for anything else. Equal reactions

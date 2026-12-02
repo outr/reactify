@@ -59,6 +59,13 @@ class AllocationSpec extends AnyWordSpec with Matchers {
       each(10000)(i => x @= 1 + (i & 1)) should be <= 4.0
       ys.map(_.get) should be(Vector(2, 3, 4))
     }
+    "allocate nothing to fire an event set on a channel with `@=`" in {
+      val c = Channel[Int]
+      var heard = 0
+      c.attach(i => heard += i)
+      each(10000)(i => c @= 1 + (i & 1)) should be <= 4.0
+      heard should be > 0
+    }
     "allocate next to nothing to add a value's second to 32nd reactions" in {
       val f = (_: Int) => ()
       val made = Array.tabulate(32)(i => Reaction[Int](x => f(x + i)))

@@ -12,7 +12,7 @@ val allScalaVersions = scala3 :: scala2
 
 ThisBuild / name := "reactify"
 ThisBuild / organization := "com.outr"
-ThisBuild / version := "4.2.6"
+ThisBuild / version := "4.2.7-SNAPSHOT"
 ThisBuild / scalaVersion := scala3
 ThisBuild / crossScalaVersions := allScalaVersions
 
@@ -45,6 +45,12 @@ lazy val reactify = crossProject(JVMPlatform, JSPlatform, NativePlatform)
       "org.scalatest" %%% "scalatest" % "3.2.19" % "test"
     ),
     crossScalaVersions := allScalaVersions
+  )
+  .jvmSettings(
+    // the JVM's specs in a JVM of their own compiled by C1 alone, which takes no allocation away (C2's escape analysis
+    // does, once it has compiled a method): what AllocationSpec counts is then what the code makes, every run
+    Test / fork := true,
+    Test / javaOptions ++= Seq("-XX:TieredStopAtLevel=1", "-Xmx1g")
   )
 
 //lazy val benchmark = project

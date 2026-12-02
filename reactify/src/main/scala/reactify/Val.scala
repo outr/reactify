@@ -390,14 +390,18 @@ object Val {
     /** Done with: it holds nothing it read (a table, emptied, kept for the next that needs one, unless very large). */
     def clear(): Unit = {
       var i = 0
-      while (i < count) {
-        reads(i) = null
-        i += 1
+      // (what a large evaluation grew is let go: kept, a layout reading every child of a long column kept arrays as long
+      // as the column at each depth for ever, which on the web was more than the bookkeeping it saved)
+      if (count > 64) reads = new Array[Val[_]](8)
+      else {
+        while (i < count) {
+          reads(i) = null
+          i += 1
+        }
       }
       count = 0
-      if (reads.length > 1024) reads = new Array[Val[_]](8)
       if (table != null) {
-        if (table.length <= 1024) {
+        if (table.length <= 64) {
           i = 0
           while (i < table.length) {
             table(i) = null

@@ -8,5 +8,7 @@ case class ChannelGroup[T](items: List[Channel[T]]) extends Channel[T] with Grou
 
   override def set(value: => T): Unit = items.foreach(_.set(value))
 
+  override def static(value: T): Unit = items.foreach(_.static(value))
+
   override def and(that: Channel[T]): Channel[T] = ChannelGroup(items ::: List(that))
 }

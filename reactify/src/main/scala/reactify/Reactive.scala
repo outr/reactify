@@ -179,14 +179,11 @@ trait Reactive[T] {
         case other => many = other()
       }
       case h: Reactions[T @unchecked] => h.synchronized {
-        val s = h.store
-        if (s != null) {
-          if (s.index != null) many = s.index()
-          else {
-            items = s.items
-            n = s.count
-            s.shared = true
-          }
+        if (h.index != null) many = h.index()
+        else {
+          items = h.items
+          n = h.count
+          if (n > 0) h.read()
         }
       }
       case _ => // none

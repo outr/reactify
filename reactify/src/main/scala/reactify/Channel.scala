@@ -10,6 +10,11 @@ import reactify.group.ChannelGroup
 class Channel[T] extends Reactive[T] with Mutable[T] {
   override def set(f: => T): Unit = fireHeard(f, None)
 
+  /** `value` fired as it is: no function made for it, as `set` takes one (what `@=` did, at every event, a closure that
+    * only a JIT's escape analysis took away). A subclass that takes events in its own `set` takes them here too
+    * (`ChannelGroup`). */
+  override def static(value: T): Unit = fireHeard(value, None)
+
   /**
     * Group multiple channels together
     */
