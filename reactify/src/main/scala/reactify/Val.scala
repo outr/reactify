@@ -194,10 +194,10 @@ object Val {
     * value, rather than marking a value that was evaluated correctly as failed. A value set as it is (no function) is
     * evaluated as its function was, reading nothing: to the value it has.
     *
-    * What the function reads is noted in the thread's frame for this depth of evaluation (`Frame`, kept from one
-    * evaluation to the next), each value once, and compared with what it read last time (`_references`) where it is:
-    * only where they differ is a set of them made. A set grown a value at a time and an evaluation's own frame were
-    * most of what an evaluation cost, made at every one though what it reads is nearly always what it read before. */
+    * What the function reads is noted in its frame (`Frame`, the first value read held in it), each value once, and
+    * compared with what it read last time (`_references`) where it is: only where they differ is a set of them made. A
+    * set grown a value at a time, compared by its equality, was most of what an evaluation cost, made at every one though
+    * what it reads is nearly always what it read before. */
   def evaluate[T](v: Val[T], updating: Boolean): Unit = {
     val f = v.function
     var evaluated: T = null.asInstanceOf[T]
@@ -211,19 +211,16 @@ object Val {
       }
     } else {
       val c = Reactive.propagations.get()
+      val outer = c.evaluating
       val e = c.enterEvaluation(v, updating)
       try {
-        try {
-          evaluated = f()
-        } catch {
-          case t: Throwable => failed = t
-        } finally {
-          c.evaluating = e.outer
-        }
-        if (failed == null) follow(v, e)
+        evaluated = f()
+      } catch {
+        case t: Throwable => failed = t
       } finally {
-        c.leaveEvaluation(e)
+        c.evaluating = outer
       }
+      if (failed == null) follow(v, e)
     }
 
     failed match {
@@ -254,14 +251,14 @@ object Val {
     var same = before.size == n
     var i = 0
     while (same && i < n) {
-      same = before.contains(e.reads(i))
+      same = before.contains(e.readAt(i))
       i += 1
     }
     if (!same) {
       var references: Set[Val[_]] = Set.empty
       i = 0
       while (i < n) {
-        references += e.reads(i)
+        references += e.readAt(i)
         i += 1
       }
       if (!sameReferences(before, references)) {
@@ -308,26 +305,34 @@ object Val {
     }
   }
 
-  /** An evaluation under way (`evaluate`): the value, whether it is worked out again for a change, the one it is
-    * nested in, and what it has read, each once, in the order first read (the first `count` of `reads`). Past
-    * `Val.Scanned` values read, an open table of them by identity (`table`) tells a value read before at once. One for
-    * each depth of evaluation on a thread, kept there for the next (`Reactive.Propagations.enterEvaluation`). */
-  private[reactify] final class Frame {
-    var v: Val[_] = null
-    var updating: Boolean = false
-    var outer: Frame = null
-    var reads: Array[Val[_]] = new Array[Val[_]](8)
-    var count: Int = 0
+  /** An evaluation under way (`evaluate`, which keeps the one it is nested in): the value, whether it is worked out
+    * again for a change, and what it has read, each once, in the order first read: the first itself (`first`; most
+    * values read one), the rest in `reads`, made at the second read. Past `Val.Scanned` values read, an open table of
+    * them by identity (`table`) tells a value read before at once. Made for each evaluation
+    * (`Reactive.Propagations.enterEvaluation`). */
+  private[reactify] final class Frame(val v: Val[_], updates: Boolean) {
+    private var first: Val[_] = null
+    private var reads: Array[Val[_]] = null
+    // how many values it has read, `first` among them, and whether it is worked out again for a change
+    // (`Val.Updating`): one field for both, so that a frame is four references and a number
+    private var counted: Int = if (updates) Val.Updating else 0
     private var table: Array[Val[_]] = null
-    // a table let go of by the last evaluation that needed one, for the next
-    private var spare: Array[Val[_]] = null
+
+    def updating: Boolean = (counted & Val.Updating) != 0
+    def count: Int = counted & (Val.Updating - 1)
+
+    /** The `i`th value read, the first 0. */
+    def readAt(i: Int): Val[_] = if (i == 0) first else reads(i - 1)
 
     /** `r` read: noted, unless it was already. */
     def read(r: Val[_]): Unit = {
-      if (table == null) {
-        var seen = false
+      if (count == 0) {
+        first = r
+        counted += 1
+      } else if (table == null) {
+        var seen = first eq r
         var i = 0
-        while (!seen && i < count) {
+        while (!seen && i < count - 1) {
           seen = reads(i) eq r
           i += 1
         }
@@ -341,26 +346,27 @@ object Val {
     }
 
     private def add(r: Val[_]): Unit = {
-      if (count == reads.length) {
-        val more = new Array[Val[_]](count * 2)
+      val n = count - 1
+      if (reads == null) reads = new Array[Val[_]](4)
+      else if (n == reads.length) {
+        val more = new Array[Val[_]](n * 2)
         var i = 0
-        while (i < count) {
+        while (i < n) {
           more(i) = reads(i)
           i += 1
         }
         reads = more
       }
-      reads(count) = r
-      count += 1
+      reads(n) = r
+      counted += 1
     }
 
     // the table made, of what has been read
     private def tabled(): Unit = {
-      table = if (spare != null) spare else new Array[Val[_]](64)
-      spare = null
+      table = new Array[Val[_]](64)
       var i = 0
       while (i < count) {
-        put(reads(i))
+        put(readAt(i))
         i += 1
       }
     }
@@ -386,38 +392,13 @@ object Val {
         false
       }
     }
-
-    /** Done with: it holds nothing it read (a table, emptied, kept for the next that needs one, unless very large). */
-    def clear(): Unit = {
-      var i = 0
-      // (what a large evaluation grew is let go: kept, a layout reading every child of a long column kept arrays as long
-      // as the column at each depth for ever, which on the web was more than the bookkeeping it saved)
-      if (count > 64) reads = new Array[Val[_]](8)
-      else {
-        while (i < count) {
-          reads(i) = null
-          i += 1
-        }
-      }
-      count = 0
-      if (table != null) {
-        if (table.length <= 64) {
-          i = 0
-          while (i < table.length) {
-            table(i) = null
-            i += 1
-          }
-          spare = table
-        }
-        table = null
-      }
-      v = null
-      outer = null
-    }
   }
 
   /** How many values read a frame looks through to tell one read before, before it keeps a table of them. */
   private[reactify] val Scanned: Int = 8
+
+  // the bit of a frame's count saying it is worked out again for a change: low enough to stay a small integer to V8
+  private[reactify] val Updating: Int = 1 << 20
 
   /** What an evaluation under way was, before `Frame`: no longer made, kept for code compiled against it. */
   class Evaluating(val v: Val[_], val updating: Boolean, var references: Set[Val[_]] = Set.empty)

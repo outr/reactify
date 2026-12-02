@@ -7,8 +7,9 @@ import reactify.{Channel, Val, Var}
 
 /** What reactify's own bookkeeping allocates, on the JVM, by the thread's count of bytes allocated (the least of five
   * runs, after a warm-up; values between 1 and 2, which the JVM keeps boxed once). Before 4.2.6 an evaluation made a
-  * frame of its own and a set grown a value at a time of what it read, a fire a propagation and the value before as an
-  * `Option` for any reaction, and a value's second to 32nd reactions were added to a list by a copy of it. */
+  * frame and a set grown a value at a time of what it read (it makes a frame of 32 bytes, holding the first value read),
+  * a fire a propagation and the value before as an `Option` for any reaction, and a value's second to 32nd reactions
+  * were added to a list by a copy of it. */
 class AllocationSpec extends AnyWordSpec with Matchers {
   private val threads = java.lang.management.ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
 
@@ -38,25 +39,26 @@ class AllocationSpec extends AnyWordSpec with Matchers {
   }
 
   "reactify's bookkeeping" should {
-    "allocate nothing to evaluate a value whose dependencies are those it had" in {
+    "allocate only its frame to evaluate a value whose dependencies are those it had" in {
       val x = Var(1)
       val z = Var(2)
       val y = Val(x() + z() + x())
-      each(10000)(i => x @= 1 + (i & 1)) should be <= 4.0
+      // (its frame, holding the first value read, and an array for the second: 64 bytes)
+      each(10000)(i => x @= 1 + (i & 1)) should be <= 64.0
       y() should be(6)
     }
-    "allocate only the value before, as an Option, to fire a value heard by a reaction of its own" in {
+    "allocate only its frame and the value before, as an Option, to fire a value heard by a reaction of its own" in {
       val x = Var(1)
       val y = Val(x() + 1)
       var heard = 0
       y.attach(_ => heard += 1)
-      each(10000)(i => x @= 1 + (i & 1)) should be <= 20.0
+      each(10000)(i => x @= 1 + (i & 1)) should be <= 48.0
       heard should be > 0
     }
-    "allocate nothing for a fire heard only by values worked out from it" in {
+    "allocate only their frames for a fire heard only by values worked out from it" in {
       val x = Var(1)
       val ys = (0 until 3).map(i => Val(x() + i))
-      each(10000)(i => x @= 1 + (i & 1)) should be <= 4.0
+      each(10000)(i => x @= 1 + (i & 1)) should be <= 96.0
       ys.map(_.get) should be(Vector(2, 3, 4))
     }
     "allocate nothing to fire an event set on a channel with `@=`" in {

@@ -284,6 +284,7 @@ object Reactive {
     * with a shallow stack does not overrun it, large enough that an ordinary layout never reaches it. */
   private[reactify] val maxDepth: Int = 8
 
+
   /** What a value known to have no reactions of its own holds (`heldReactions`): one never given any, fired, or one
     * whose last was taken out. */
   private[reactify] val Unheard: AnyRef = new Marker
@@ -306,11 +307,8 @@ object Reactive {
     private var frames: Array[Propagation] = null
     private var nested: Int = 0
 
-    /** The evaluation under way on this thread (`Val.evaluate`), the innermost, or null; and the thread's evaluations'
-      * frames, by how deeply they nest, each kept for the next at its depth, as `frames` are. */
+    /** The evaluation under way on this thread (`Val.evaluate`), the innermost, or null. */
     var evaluating: Val.Frame = null
-    private var evaluations: Array[Val.Frame] = null
-    private var evaluated: Int = 0
 
     /** A propagation of `reactive` begun, inside the innermost under way: the thread's at this depth. */
     def enter(reactive: Reactive[_]): Propagation = {
@@ -337,41 +335,18 @@ object Reactive {
       p.outer = null
     }
 
-    /** An evaluation of `v` begun, inside the one under way: the thread's frame at this depth, the innermost now. */
+    /** An evaluation of `v` begun, inside the one under way: a frame of its own, the innermost now. (Frames kept for
+      * each depth, as propagations are, kept more of the web's memory than they saved, measured in EveryUI's check: a
+      * frame is small, and holds the first value read itself.) */
     def enterEvaluation(v: Val[_], updating: Boolean): Val.Frame = {
-      if (evaluations == null) evaluations = new Array[Val.Frame](16)
-      else if (evaluated == evaluations.length) evaluations = grownEvaluations(evaluations)
-      var e = evaluations(evaluated)
-      if (e == null) {
-        e = new Val.Frame
-        evaluations(evaluated) = e
-      }
-      e.v = v
-      e.updating = updating
-      e.outer = evaluating
-      evaluated += 1
+      val e = new Val.Frame(v, updating)
       evaluating = e
       e
     }
 
-    /** `e`, the evaluation begun last, done with (once `evaluating` is what it was nested in): it holds nothing after. */
-    def leaveEvaluation(e: Val.Frame): Unit = {
-      evaluated -= 1
-      e.clear()
-    }
 
     private def grown(a: Array[Propagation]): Array[Propagation] = {
       val b = new Array[Propagation](a.length * 2)
-      var i = 0
-      while (i < a.length) {
-        b(i) = a(i)
-        i += 1
-      }
-      b
-    }
-
-    private def grownEvaluations(a: Array[Val.Frame]): Array[Val.Frame] = {
-      val b = new Array[Val.Frame](a.length * 2)
       var i = 0
       while (i < a.length) {
         b(i) = a(i)
