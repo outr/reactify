@@ -30,13 +30,13 @@ reactify is published to Sonatype OSS and Maven Central currently supporting:
 Configuring the dependency in SBT simply requires:
 
 ```
-libraryDependencies += "com.outr" %% "reactify" % "4.1.3"
+libraryDependencies += "com.outr" %% "reactify" % "4.3.0"
 ```
 
 or, for Scala.js / Scala Native / cross-building:
 
 ```
-libraryDependencies += "com.outr" %%% "reactify" % "4.1.3"
+libraryDependencies += "com.outr" %%% "reactify" % "4.3.0"
 ```
 
 ## Concepts
