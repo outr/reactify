@@ -320,6 +320,10 @@ object Reactions {
     * emulates it (a Roku) was most of what adding a reaction cost. Any other reaction is the same only as itself, as the
     * index (`keyOf`) already took it. */
   private[reaction] def same(a: Reaction[_], b: Reaction[_]): Boolean = if (a eq b) true else a match {
+    case x: ContextReaction[_] => b match {
+      case y: ContextReaction[_] => (x.captured eq y.captured) && same(x.reaction, y.reaction)
+      case _ => false
+    }
     case x: FunctionReaction[_] => b match {
       case y: FunctionReaction[_] => (x.f eq y.f) && x.priority == y.priority
       case _ => false

@@ -59,7 +59,7 @@ trait Reactive[T] {
     * @return created Reaction[T]
     */
   def attach(f: T => Unit, priority: Double = Priority.Normal): Reaction[T] = {
-    Reactions.add(this, Reaction[T](f, priority))
+    Reactions.add(this, ReactionContext.around(Reaction[T](f, priority)))
   }
 
   /**
@@ -70,7 +70,7 @@ trait Reactive[T] {
     * @return created Reaction[T]
     */
   def changes(f: (T, T) => Unit, priority: Double = Priority.Normal): Reaction[T] = {
-    Reactions.add(this, Reaction.changes[T](f, priority))
+    Reactions.add(this, ReactionContext.around(Reaction.changes[T](f, priority)))
   }
 
   /**
@@ -99,7 +99,7 @@ trait Reactive[T] {
       Reactions.remove(this, reaction)
       f(t)
     }
-    reaction = Reaction[T](function, priority)
+    reaction = ReactionContext.around(Reaction[T](function, priority))
     Reactions.add(this, reaction)
     reaction
   }

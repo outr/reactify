@@ -271,3 +271,26 @@ a bind b
 ```
 
 We need implicits to be able to convert between the two, but now changes to one will propagate to the other.
+
+### Reaction Context
+
+As of 4.3.0 an app can have a reaction run with what was current where it was attached (the window acting, a request,
+a tenant), whoever fires it and on whatever thread. Install a `ReactionContext`:
+
+```scala
+object Tenants extends ReactionContext {
+  private val current = new ThreadLocal[String]
+  override def capture(): AnyRef = current.get()               // null: nothing kept, nothing made
+  override def enter(captured: AnyRef): AnyRef = {
+    val before = current.get()
+    current.set(captured.asInstanceOf[String])
+    before
+  }
+  override def exit(before: AnyRef): Unit = current.set(before.asInstanceOf[String])
+}
+ReactionContext.install(Tenants)
+```
+
+From then on a reaction attached with `attach`, `changes`, `on` or `once` while something is current runs with it
+current, and a value worked out from others (`Val(...)`, `:=`) is worked out again with what was current as it was
+first worked out. With none installed, or nothing current, nothing is kept and nothing is made.

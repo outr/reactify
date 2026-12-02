@@ -83,5 +83,25 @@ class AllocationSpec extends AnyWordSpec with Matchers {
       // (what the JIT leaves of the view and the array's growth: 18 to 36 bytes on HotSpot; a copied list was 280)
       per should be <= 64.0
     }
+    "allocate nothing more to attach and fire a reaction where a context is installed but nothing is current" in {
+      val v = Var(1)
+      val f = (_: Int) => ()
+      // attached and taken out again, with none installed, then with one capturing nothing (`Contexts`, none current)
+      def attached(): Double = each(10000) { _ =>
+        val r = v.attach(f)
+        v.reactions -= r
+      }
+      reactify.ReactionContext.install(null)
+      val plain = try attached() finally Contexts.installed()
+      val installed = attached()
+      installed should be <= plain
+      // and a fire heard by its own reaction as with none (the second spec above)
+      val x = Var(1)
+      val y = Val(x() + 1)
+      var heard = 0
+      y.attach(_ => heard += 1)
+      each(10000)(i => x @= 1 + (i & 1)) should be <= 48.0
+      heard should be > 0
+    }
   }
 }

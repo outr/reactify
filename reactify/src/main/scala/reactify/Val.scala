@@ -58,7 +58,7 @@ class Val[T] protected() extends Reactive[T] with Stateful[T] {
   def references: Set[Val[_]] = _references
 
   // what it hears its dependencies change by, made when it first has one
-  private lazy val reaction: Reaction[Any] = new Val.Dependent(this)
+  private lazy val reaction: Reaction[Any] = ReactionContext.dependent(this)
 
   protected def set(value: => T): Unit = Val.set(this, value)
 
@@ -298,10 +298,21 @@ object Val {
 
   /** What a value hears the values it is worked out from change by: it works itself out again. It reads nothing of
     * the change, so a fire gives it no value before (`Reactive.propagate`). */
-  private[reactify] final class Dependent(v: Val[_]) extends Reaction[Any] {
+  private[reactify] class Dependent(v: Val[_]) extends Reaction[Any] {
     override def apply(value: Any, previous: Option[Any]): ReactionStatus = {
       Val.evaluate(v, updating = true)
       ReactionStatus.Continue
+    }
+  }
+
+  /** A `Dependent` that works its value out again with what was current as it was made (`ReactionContext`): what was
+    * current as the value was first worked out from others. */
+  private[reactify] final class ContextDependent(v: Val[_], context: ReactionContext, captured: AnyRef)
+    extends Dependent(v) {
+    override def apply(value: Any, previous: Option[Any]): ReactionStatus = {
+      val before = context.enter(captured)
+      try super.apply(value, previous)
+      finally context.exit(before)
     }
   }
 
