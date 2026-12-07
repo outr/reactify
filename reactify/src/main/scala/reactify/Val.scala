@@ -183,6 +183,21 @@ object Val {
     }
   }
 
+  /** `f`, with what it reads made no dependency of a value being worked out around it: for what a change sets going
+    * rather than what the value is worked out from (a UI laying out the components a value's function made, which
+    * read where each one sits, the value's function then run again as each one was put in its place, and again for
+    * the ones made then). A value worked out inside `f` still depends on what it reads itself. */
+  def untracked[T](f: => T): T = {
+    val c = Reactive.propagations.get()
+    val outer = c.evaluating
+    if (outer == null) f
+    else {
+      c.evaluating = null
+      try f
+      finally c.evaluating = outer
+    }
+  }
+
   def apply[T](value: => T): Val[T] = {
     val v = new Val[T]
     v.set(value)
